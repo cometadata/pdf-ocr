@@ -146,3 +146,70 @@ class TestGetPhysicalGpuIds:
         import os
         os.environ.pop("CUDA_VISIBLE_DEVICES", None)
         assert get_physical_gpu_ids() == []
+
+
+class TestDetectGpusSmi:
+    @patch("pdf_ocr.gpu.subprocess.check_output")
+    def test_parses_nvidia_smi_output(self, mock_check):
+        from pdf_ocr.gpu import detect_gpus_smi
+
+        mock_check.return_value = "0, GPU-aaa, NVIDIA H200, 143771\n"
+        with patch.dict("os.environ", {}, clear=True):
+            gpus = detect_gpus_smi()
+        assert len(gpus) == 1
+        assert gpus[0] == GPUInfo(index=0, name="NVIDIA H200", vram_mb=143771)
+
+    @patch("pdf_ocr.gpu.subprocess.check_output")
+    def test_filters_by_cuda_visible_devices(self, mock_check):
+        from pdf_ocr.gpu import detect_gpus_smi
+
+        mock_check.return_value = (
+            "0, GPU-aaa, NVIDIA H200, 143771\n"
+            "1, GPU-bbb, NVIDIA H200, 143771\n"
+        )
+        with patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "1"}, clear=False):
+            gpus = detect_gpus_smi()
+        assert len(gpus) == 1
+        assert gpus[0].index == 0
+        assert gpus[0].vram_mb == 143771
+
+    @patch("pdf_ocr.gpu.subprocess.check_output")
+    def test_filters_by_uuid(self, mock_check):
+        from pdf_ocr.gpu import detect_gpus_smi
+
+        mock_check.return_value = (
+            "0, GPU-aaa, NVIDIA L4, 24576\n"
+            "1, GPU-bbb, NVIDIA H200, 143771\n"
+        )
+        with patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "GPU-bbb"}, clear=False):
+            gpus = detect_gpus_smi()
+        assert len(gpus) == 1
+        assert gpus[0].name == "NVIDIA H200"
+
+    @patch("pdf_ocr.gpu.subprocess.check_output", side_effect=FileNotFoundError("no smi"))
+    @patch("pdf_ocr.gpu.detect_gpus", return_value=[GPUInfo(index=0, name="Fallback", vram_mb=81920)])
+    def test_falls_back_to_detect_gpus_when_smi_missing(self, mock_detect, _mock_check):
+        from pdf_ocr.gpu import detect_gpus_smi
+
+        with patch.dict("os.environ", {}, clear=True):
+            gpus = detect_gpus_smi()
+        assert gpus == [GPUInfo(index=0, name="Fallback", vram_mb=81920)]
+        mock_detect.assert_called_once()
+
+    @patch("pdf_ocr.gpu.subprocess.check_output")
+    def test_parses_compute_cap_and_fp8_support(self, mock_check):
+        from pdf_ocr.gpu import detect_gpus_smi, supports_native_fp8
+
+        mock_check.return_value = "0, GPU-aaa, NVIDIA H200, 143771, 9.0\n"
+        with patch.dict("os.environ", {}, clear=True):
+            h200 = detect_gpus_smi()
+        assert h200[0].compute_cap == (9, 0)
+        assert supports_native_fp8(h200) is True
+
+        mock_check.return_value = "0, GPU-bbb, NVIDIA A100-SXM4-80GB, 81920, 8.0\n"
+        with patch.dict("os.environ", {}, clear=True):
+            a100 = detect_gpus_smi()
+        assert a100[0].compute_cap == (8, 0)
+        assert supports_native_fp8(a100) is False
+        assert supports_native_fp8([]) is True
+        assert supports_native_fp8([GPUInfo(0, "Unknown", 81920)]) is True

@@ -55,7 +55,7 @@ results = convert("./pdfs/", base_url="http://localhost:8000", output="./output/
 
 ## Model Configuration
 
-Models are configured via YAML files in `models/`. The default bundled config (`lighton_ocr_3_0_8b`) uses [LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) and needs vLLM 0.30.0; `lighton_ocr_2_1b` uses [LightOnOCR-2-1B](https://huggingface.co/lightonai/LightOnOCR-2-1B). Custom configs can be passed by path:
+Models are configured via YAML files in `models/`. The default bundled config (`lighton_ocr_3_0_8b`) uses [LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) with vLLM 0.30.0 (400 DPI, longest edge 2048 px, FP8 weights on compute capability 8.9+ with automatic native-precision fallback on older GPUs, `non_kv_reserve_gb: 8.5` for deterministic `--kv-cache-memory`, and 2 CUDA MPS replicas on 75+ GB single GPUs). Containers running default `max_concurrency: 512` should provide more than 16 GiB of `/dev/shm` (`--shm-size=20g` or `--ipc=host`), or `pdf_ocr` automatically falls back to the system temp directory. `lighton_ocr_2_1b` uses [LightOnOCR-2-1B](https://huggingface.co/lightonai/LightOnOCR-2-1B). Custom configs can be passed by path:
 
 ```bash
 python -m pdf_ocr paper.pdf --model ./my_model.yaml

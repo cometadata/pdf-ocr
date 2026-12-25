@@ -6,24 +6,31 @@ vllm_args:
   default-chat-template-kwargs: '{"enable_thinking": false}'
   no-enable-prefix-caching: true
   mm-processor-cache-gb: 0
-  max-model-len: 18000
-  gpu-memory-utilization: 0.90
+  enable-chunked-prefill: true
+  max-model-len: 9216
+  max-num-seqs: 512
+  max-num-batched-tokens: 32768
+  compilation-config: '{"compile_mm_encoder": true, "max_cudagraph_capture_size": 512}'
+  quantization: fp8
+  gpu-memory-utilization: 0.85
   trust-remote-code: true
-  api-server-count: 4
+  api-server-count: 8
 
 inference:
   max_tokens: 4096
   temperature: 0.2
   top_p: 0.9
   batch_size: 512
-  max_concurrency: 256
+  max_concurrency: 512
   request_timeout: 600
   max_retries: 3
   retry_backoff: 2.0
   offline_batch_size: 512
-  render_workers: 12
+  render_workers: 8
   max_retry_depth: 3
   flush_every: 10
+  servers_per_gpu: 2
+  non_kv_reserve_gb: 8.5
 
 pdf_rendering:
   dpi: 400

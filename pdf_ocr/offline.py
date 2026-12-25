@@ -27,6 +27,7 @@ _SERVER_ONLY_ARGS = frozenset({
     "chat-template",
     "default-chat-template-kwargs",
     "api-server-count",
+    "allowed-local-media-path",
 })
 
 _NEGATION_FLAGS = frozenset({
@@ -72,6 +73,14 @@ def build_engine_kwargs(config: ModelConfig, auto_kwargs: Dict[str, Any] | None 
     return kwargs
 
 
+def _extract_chat_template_kwargs(config: ModelConfig) -> Dict[str, Any]:
+    raw = config.vllm_args.get("default-chat-template-kwargs")
+    if not raw:
+        return {}
+    parsed = _coerce_value(raw)
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _dp_worker(
     gpu_id: str,
     engine_kwargs: Dict[str, Any],
@@ -81,6 +90,7 @@ def _dp_worker(
     input_queue: mp.Queue,
     output_queue: mp.Queue,
     worker_batch_size: int = 8,
+    chat_template_kwargs: Dict[str, Any] | None = None,
 ) -> None:
     """Worker process for data-parallel inference on a single GPU."""
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu_id
@@ -110,10 +120,13 @@ def _dp_worker(
                     ]}]
                     for image in micro_batch
                 ]
-                outputs = llm.chat(
-                    messages=messages_list,
-                    sampling_params=sampling_params,
-                )
+                chat_kwargs: Dict[str, Any] = {
+                    "messages": messages_list,
+                    "sampling_params": sampling_params,
+                }
+                if chat_template_kwargs:
+                    chat_kwargs["chat_template_kwargs"] = chat_template_kwargs
+                outputs = llm.chat(**chat_kwargs)
                 all_results.extend(
                     o.outputs[0].text if o.outputs else "" for o in outputs
                 )
@@ -126,6 +139,7 @@ class VLLMOfflineEngine:
 
     def __init__(self, config: ModelConfig) -> None:
         self.config = config
+        self._chat_template_kwargs = _extract_chat_template_kwargs(config)
         self._workers: List[mp.Process] = []
         self._input_queues: List[mp.Queue] = []
         self._output_queue: mp.Queue | None = None
@@ -136,7 +150,12 @@ class VLLMOfflineEngine:
                 "it will be ignored for offline inference"
             )
 
-        from .gpu import detect_gpus, get_physical_gpu_ids, recommend_engine_kwargs
+        from .gpu import (
+            detect_gpus,
+            get_physical_gpu_ids,
+            recommend_engine_kwargs,
+            supports_native_fp8,
+        )
 
         gpus = detect_gpus()
         auto_kwargs = recommend_engine_kwargs(gpus)
@@ -144,6 +163,12 @@ class VLLMOfflineEngine:
             LOGGER.info("Auto-detected GPU config: %s", auto_kwargs)
 
         engine_kwargs = build_engine_kwargs(config, auto_kwargs=auto_kwargs)
+        if str(engine_kwargs.get("quantization", "")).lower() == "fp8" and not supports_native_fp8(gpus):
+            LOGGER.warning(
+                "GPU compute capability < 8.9 does not support native FP8 tensor cores; "
+                "disabling quantization='fp8'"
+            )
+            engine_kwargs.pop("quantization", None)
         gpu_ids = get_physical_gpu_ids()
 
         if len(gpu_ids) > 1:
@@ -196,6 +221,7 @@ class VLLMOfflineEngine:
                     self._output_queue,
                     worker_batch_size,
                 ),
+                kwargs={"chat_template_kwargs": self._chat_template_kwargs} if self._chat_template_kwargs else {},
             )
             p.start()
             self._workers.append(p)
@@ -239,6 +265,7 @@ class VLLMOfflineEngine:
                 self._output_queue,
                 self.config.inference.worker_batch_size,
             ),
+            kwargs={"chat_template_kwargs": getattr(self, "_chat_template_kwargs", None)} if getattr(self, "_chat_template_kwargs", None) else {},
         )
         p.start()
         self._workers[worker_idx] = p
@@ -265,10 +292,13 @@ class VLLMOfflineEngine:
             for image in images
         ]
 
-        outputs = self._llm.chat(
-            messages=messages_list,
-            sampling_params=self._sampling_params,
-        )
+        chat_kwargs: Dict[str, Any] = {
+            "messages": messages_list,
+            "sampling_params": self._sampling_params,
+        }
+        if getattr(self, "_chat_template_kwargs", None):
+            chat_kwargs["chat_template_kwargs"] = self._chat_template_kwargs
+        outputs = self._llm.chat(**chat_kwargs)
         t_infer = time.monotonic()
 
         results = [o.outputs[0].text if o.outputs else "" for o in outputs]

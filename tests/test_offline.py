@@ -97,12 +97,23 @@ class TestBuildEngineKwargs:
         config = self._make_config({
             "default-chat-template-kwargs": '{"enable_thinking": false}',
             "api-server-count": 4,
+            "allowed-local-media-path": "/dev/shm/x",
             "max-model-len": 18000,
         })
         kwargs = build_engine_kwargs(config)
         assert "default_chat_template_kwargs" not in kwargs
         assert "api_server_count" not in kwargs
+        assert "allowed_local_media_path" not in kwargs
         assert kwargs["max_model_len"] == 18000
+
+    def test_bundled_lighton_ocr_3_kwargs_valid(self):
+        from pdf_ocr.config import load_config
+
+        kwargs = build_engine_kwargs(load_config("lighton_ocr_3_0_8b"))
+        assert kwargs["model"] == "lightonai/LightOnOCR-3-0.8B"
+        assert "api_server_count" not in kwargs
+        assert "default_chat_template_kwargs" not in kwargs
+        assert "allowed_local_media_path" not in kwargs
 
     def test_negation_prefix(self):
         config = self._make_config({
@@ -234,6 +245,27 @@ class TestVLLMOfflineEngine:
         messages_list = call_args[1].get("messages") or call_args[0][0]
         image_value = messages_list[0][0]["content"][0]["image_pil"]
         assert isinstance(image_value, Image.Image)
+
+    @patch.dict("sys.modules", {"vllm": MagicMock()})
+    def test_infer_batch_passes_chat_template_kwargs(self):
+        from PIL import Image
+        import sys
+
+        mock_vllm = sys.modules["vllm"]
+        mock_llm_instance = MagicMock()
+        mock_vllm.LLM.return_value = mock_llm_instance
+        mock_llm_instance.chat.return_value = [MagicMock(outputs=[MagicMock(text="ok")])]
+
+        config = ModelConfig(
+            model_id="test/model",
+            served_model_name="test-model",
+            vllm_args={"default-chat-template-kwargs": '{"enable_thinking": false}'},
+        )
+        engine = VLLMOfflineEngine(config)
+        assert engine.infer_batch([Image.new("RGB", (10, 10))]) == ["ok"]
+        assert mock_llm_instance.chat.call_args.kwargs["chat_template_kwargs"] == {
+            "enable_thinking": False
+        }
 
     @patch.dict("sys.modules", {"vllm": MagicMock()})
     def test_infer_batch_empty(self):
@@ -679,3 +711,43 @@ class TestFactoryIntegration:
             served_model_name="test",
         ))
         assert engine is mock_instance
+
+
+class TestOfflineFp8ArchGuard:
+    @patch.dict("sys.modules", {"vllm": MagicMock()})
+    @patch("pdf_ocr.gpu.get_physical_gpu_ids", return_value=["0"])
+    @patch(
+        "pdf_ocr.gpu.detect_gpus",
+        return_value=[GPUInfo(0, "NVIDIA A100", 81920, compute_cap=(8, 0))],
+    )
+    def test_ampere_strips_fp8_quantization(self, _mock_gpus, _mock_ids):
+        import sys
+
+        mock_vllm = sys.modules["vllm"]
+        config = ModelConfig(
+            model_id="lightonai/LightOnOCR-3-0.8B",
+            served_model_name="lighton-ocr-3",
+            vllm_args={"quantization": "fp8", "max-model-len": 9216},
+        )
+        VLLMOfflineEngine(config)
+        kwargs = mock_vllm.LLM.call_args.kwargs
+        assert "quantization" not in kwargs
+
+    @patch.dict("sys.modules", {"vllm": MagicMock()})
+    @patch("pdf_ocr.gpu.get_physical_gpu_ids", return_value=["0"])
+    @patch(
+        "pdf_ocr.gpu.detect_gpus",
+        return_value=[GPUInfo(0, "NVIDIA H200", 143771, compute_cap=(9, 0))],
+    )
+    def test_hopper_keeps_fp8_quantization(self, _mock_gpus, _mock_ids):
+        import sys
+
+        mock_vllm = sys.modules["vllm"]
+        config = ModelConfig(
+            model_id="lightonai/LightOnOCR-3-0.8B",
+            served_model_name="lighton-ocr-3",
+            vllm_args={"quantization": "fp8", "max-model-len": 9216},
+        )
+        VLLMOfflineEngine(config)
+        kwargs = mock_vllm.LLM.call_args.kwargs
+        assert kwargs["quantization"] == "fp8"

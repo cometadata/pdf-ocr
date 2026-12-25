@@ -28,6 +28,8 @@ class InferenceConfig:
     max_retry_depth: int = 3
     flush_every: int = 10
     worker_batch_size: int = 8
+    servers_per_gpu: int = 1
+    non_kv_reserve_gb: float | None = None
 
 
 @dataclass(frozen=True)

@@ -24,10 +24,12 @@ def test_load_lighton_ocr_3_config_by_name():
     assert config.model_id == "lightonai/LightOnOCR-3-0.8B"
     assert config.served_model_name == "lighton-ocr-3"
     assert config.vllm_args["default-chat-template-kwargs"] == '{"enable_thinking": false}'
-    assert config.vllm_args["max-model-len"] == 18000
+    assert config.vllm_args["max-model-len"] == 9216
     assert config.inference.max_tokens == 4096
     assert config.inference.temperature == 0.2
     assert config.inference.top_p == 0.9
+    assert config.inference.servers_per_gpu == 2
+    assert config.inference.non_kv_reserve_gb == 8.5
     assert config.pdf_rendering.dpi == 400
     assert config.pdf_rendering.max_dimension == 2048
 

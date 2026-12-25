@@ -62,7 +62,7 @@ results = convert("./pdfs/", base_url="http://localhost:8000", output="./output/
 
 ## Inference Backends
 
-**Server mode** (default): Launches a vLLM server and sends requests via the OpenAI-compatible API. Automatically detects multiple GPUs and sets `--data-parallel-size` to match. The client uses async requests with a configurable concurrency semaphore and exponential-backoff retries. Use `--base-url` to connect to an existing server instead.
+**Server mode** (default). Launches a local vLLM server and streams page requests through the OpenAI-compatible API. On multi-GPU hosts, it sets `--data-parallel-size` to match the visible GPUs. On a single high-VRAM GPU (75 GB or more) when `servers_per_gpu > 1` and `nvidia-cuda-mps-control` is available, it starts a private CUDA MPS daemon and runs multiple local vLLM replicas behind least-inflight client routing with dead-replica failover, falling back to a single server if MPS is unavailable. When a config sets `non_kv_reserve_gb` (as `lighton_ocr_3_0_8b` does at `8.5`), single-GPU launches derive deterministic `--kv-cache-memory` from `gpu-memory-utilization` and skip vLLM memory profiling; custom models omit `non_kv_reserve_gb` and let vLLM profile weights normally. Local servers pass rendered pages via `/dev/shm` `file://` URLs with `--allowed-local-media-path` to skip base64 PNG encoding. Containers running `max_concurrency: 512` should provide more than 16 GiB of `/dev/shm` (for example `--shm-size=20g` or `--ipc=host`); if `/dev/shm` has less than 16 GiB free, `pdf_ocr` automatically falls back to the system temp directory. On GPUs with compute capability below 8.9 (such as Ampere A100), `quantization: fp8` automatically falls back to native model precision. Use `--base-url` to connect to an existing server instead.
 
 **Offline mode** (`--backend offline`): Runs vLLM directly in-process. Automatically detects multiple GPUs and distributes batches across them via round-robin data parallelism with automatic dead-worker detection and restart. GPU-specific vLLM settings (memory utilization, batched tokens) are auto-tuned based on detected VRAM. Install with `pip install .[offline]` to include the vLLM dependency.
 
@@ -72,7 +72,7 @@ Models are configured via YAML files in `models/`. Two configs are bundled:
 
 | Config | Model | Rendering | Notes |
 |---|---|---|---|
-| `lighton_ocr_3_0_8b` (default) | [LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) | 400 DPI, longest edge 2048 px | Qwen3.5 architecture; served with thinking disabled (`--default-chat-template-kwargs '{"enable_thinking": false}'`) |
+| `lighton_ocr_3_0_8b` (default) | [LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) | 400 DPI, longest edge 2048 px | Qwen3.5 architecture; served with thinking disabled, FP8 weights on compute capability 8.9+, compiled vision encoder, and 2 CUDA MPS replicas on 75+ GB single GPUs (override `max_dimension: 1792` in YAML for ~1,324 to 1,367 pages/min steady with a ~0.4% recall drop vs BF16 2048 px or ~0.65% vs FP8 2048 px) |
 | `lighton_ocr_2_1b` | [LightOnOCR-2-1B](https://huggingface.co/lightonai/LightOnOCR-2-1B) | 200 DPI, longest edge 1540 px | `--model lighton_ocr_2_1b` |
 
 Both models take the page image alone (no text prompt) and return the page as Markdown. The LightOnOCR-3 settings follow its [model card](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) (temperature 0.2, top-p 0.9, 4096 max tokens) and the `vllm serve` flags in the [LightOnOCR repository](https://github.com/lightonai/LightOnOCR).
@@ -116,9 +116,11 @@ inference:
   max_retries: 3
   retry_backoff: 2.0
   offline_batch_size: 128    # offline mode batch size
-  render_workers: 4          # parallel PDF rendering threads
+  render_workers: 4          # parallel PDF rendering workers
   max_retry_depth: 3         # recursive subdivision on failure
   flush_every: 10            # batches between HF Hub uploads
+  servers_per_gpu: 1         # local vLLM replicas per 75+ GB GPU when CUDA MPS is available
+  non_kv_reserve_gb: null    # optional non-KV VRAM reserve in GiB for deterministic --kv-cache-memory
 
 pdf_rendering:
   dpi: 200

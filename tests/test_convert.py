@@ -345,3 +345,112 @@ def test_pipeline_has_no_peek_method():
     pages = [_make_page("doc1", 0)]
     with Pipeline(iter(pages), batch_size=4, stop_event=stop) as pipeline:
         assert not hasattr(pipeline, "try_peek_next")
+
+
+def test_streaming_submit_overlaps_batches_without_drain():
+    import concurrent.futures
+
+    release_slow = threading.Event()
+    batch2_started = threading.Event()
+
+    class _StreamingStub:
+        supports_streaming_submit = True
+        max_concurrency = 4
+
+        def __init__(self):
+            self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+        def submit(self, page):
+            idx = page.page_index
+
+            def _work():
+                if idx == 0:
+                    assert batch2_started.wait(timeout=3.0), "Batch 2 page did not start before slow page 0 finished"
+                    release_slow.wait(timeout=3.0)
+                    return "md0"
+                if idx == 2:
+                    batch2_started.set()
+                    release_slow.set()
+                return f"md{idx}"
+
+            return self._pool.submit(_work)
+
+        def infer_batch(self, images):
+            raise AssertionError("infer_batch should not be called for streaming client")
+
+    pages = [_make_page("doc1", i) for i in range(4)]
+    client = _StreamingStub()
+    try:
+        batches = list(convert_pages_streaming(iter(pages), client, batch_size=2))
+    finally:
+        client._pool.shutdown(wait=True)
+
+    assert len(batches) == 2
+    assert [r[2].markdown for r in batches[0]] == ["md0", "md1"]
+    assert [r[2].markdown for r in batches[1]] == ["md2", "md3"]
+
+
+def test_streaming_submit_isolates_single_page_failure_and_respects_max_pages():
+    import concurrent.futures
+
+    class _FailingStreamingStub:
+        supports_streaming_submit = True
+        max_concurrency = 4
+
+        def submit(self, page):
+            fut: concurrent.futures.Future[str] = concurrent.futures.Future()
+            if page.page_index == 1:
+                fut.set_exception(RuntimeError("bad page"))
+            else:
+                fut.set_result(f"ok{page.page_index}")
+            return fut
+
+        def infer_batch(self, images):
+            raise AssertionError("unexpected infer_batch")
+
+    pages = [_make_page("doc1", i) for i in range(5)]
+    batches = list(convert_pages_streaming(iter(pages), _FailingStreamingStub(), batch_size=2, max_pages=3))
+    flat = [r[2].markdown for b in batches for r in b]
+    assert flat == ["ok0", "", "ok2"]
+
+
+def test_streaming_submit_no_hol_stall_past_active_window():
+    import concurrent.futures
+
+    release_page0 = threading.Event()
+    page80_started = threading.Event()
+
+    class _NoHolStub:
+        supports_streaming_submit = True
+        max_concurrency = 2
+
+        def __init__(self):
+            self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+        def submit(self, page):
+            idx = page.page_index
+
+            def _work():
+                if idx == 0:
+                    assert page80_started.wait(timeout=3.0), "HOL stall blocked page 80 behind slow page 0"
+                    release_page0.wait(timeout=3.0)
+                    return "md0"
+                if idx == 80:
+                    page80_started.set()
+                    release_page0.set()
+                return f"md{idx}"
+
+            return self._pool.submit(_work)
+
+        def infer_batch(self, images):
+            raise AssertionError("unexpected infer_batch")
+
+    pages = [_make_page("doc1", i) for i in range(85)]
+    client = _NoHolStub()
+    try:
+        batches = list(convert_pages_streaming(iter(pages), client, batch_size=16))
+    finally:
+        client._pool.shutdown(wait=True)
+
+    flat = [r[2].markdown for b in batches for r in b]
+    assert flat == [f"md{i}" for i in range(85)]

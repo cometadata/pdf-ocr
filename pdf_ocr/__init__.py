@@ -75,7 +75,7 @@ def convert(
                 data_parallel_size=data_parallel_size,
             )
             health_url = f"{base_url}/health"
-            if not wait_for_server(health_url):
+            if not wait_for_server(health_url, process=server_process):
                 shutdown_server(server_process)
                 raise RuntimeError("vLLM server did not become ready in time")
         client = VLLMClient(base_url=base_url, config=config)
@@ -93,7 +93,15 @@ def convert(
     try:
         from .convert import convert_pages_streaming, _group_by_document
 
-        pages = load_pdfs(source, config, pdf_column=pdf_column, split=split, token=hf_token)
+        target_media_dir = getattr(client, "_local_media_dir", None)
+        pages = load_pdfs(
+            source,
+            config,
+            pdf_column=pdf_column,
+            split=split,
+            token=hf_token,
+            local_media_dir=target_media_dir if target_media_dir is not None else False,
+        )
 
         all_results = []
         batch_count = 0
@@ -137,6 +145,8 @@ def convert(
             )
 
     finally:
+        if hasattr(client, "close"):
+            client.close()
         if server_process is not None:
             from .server import shutdown_server
             shutdown_server(server_process)

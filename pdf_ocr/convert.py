@@ -7,7 +7,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, List, Optional, Protocol, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 from .pdf_input import PageImage
 
@@ -45,12 +45,19 @@ def _batch_pages(pages: Iterator[PageImage], batch_size: int) -> Iterator[List[P
         yield batch
 
 
+def _close_page(page: PageImage) -> None:
+    if hasattr(page, "close"):
+        page.close()
+    elif page.image is not None:
+        page.image.close()
+
+
 def _skip_pages(source: Iterator[PageImage], n: int) -> Iterator[PageImage]:
     skipped = 0
     for page in source:
         if skipped < n:
             skipped += 1
-            page.image.close()
+            _close_page(page)
             continue
         yield page
 
@@ -167,9 +174,9 @@ class Pipeline:
                     continue
                 if isinstance(item, list):
                     for page in item:
-                        page.image.close()
+                        _close_page(page)
                 else:
-                    item.image.close()
+                    _close_page(item)
 
     def __enter__(self) -> "Pipeline":
         self.start()
@@ -223,6 +230,151 @@ def _group_by_document(
     return list(docs.values())
 
 
+def _convert_pages_streaming_pipelined(
+    source: Iterator[PageImage],
+    client: Any,
+    batch_size: int,
+    max_pages: int | None,
+    checkpoint_dir: Optional[Path],
+    skip_pages: int,
+    start: float,
+) -> Iterator[List[Tuple[str, str, PageResult]]]:
+    from .storage import save_batch_checkpoint
+
+    concurrency = getattr(client, "max_concurrency", batch_size)
+    max_active = max(int(concurrency * 1.5), batch_size, 64)
+    active_sem = threading.Semaphore(max_active)
+    pending_q: queue.Queue = queue.Queue()
+    stop_event = threading.Event()
+    feeder_error: list[BaseException] = []
+
+    def _acquire_slot() -> bool:
+        while not stop_event.is_set():
+            if active_sem.acquire(timeout=0.5):
+                return True
+        return False
+
+    def _feeder() -> None:
+        submitted = 0
+        try:
+            for page in source:
+                if stop_event.is_set() or (max_pages is not None and submitted >= max_pages):
+                    _close_page(page)
+                    return
+                if not _acquire_slot():
+                    _close_page(page)
+                    return
+                doc_id = page.doc_id
+                src = page.source
+                page_index = page.page_index
+                try:
+                    fut = client.submit(page)
+                except Exception:
+                    active_sem.release()
+                    raise
+                fut.add_done_callback(lambda _f: active_sem.release())
+                pending_q.put((doc_id, src, page_index, fut))
+                submitted += 1
+        except Exception as exc:
+            feeder_error.append(exc)
+        finally:
+            pending_q.put(None)
+
+    feeder = threading.Thread(target=_feeder, name="pdf-ocr-submitter", daemon=True)
+    feeder.start()
+
+    page_count = 0
+    batch_count = 0
+    batch_results: List[Tuple[str, str, PageResult]] = []
+    batch_start = time.time()
+
+    try:
+        while True:
+            item = pending_q.get()
+            if item is None:
+                break
+            doc_id, src, page_index, fut = item
+            try:
+                md = fut.result()
+            except Exception as exc:
+                LOGGER.error("Page %s[%d] failed: %s", doc_id, page_index, exc)
+                md = ""
+            batch_results.append((
+                doc_id,
+                src,
+                PageResult(page_index=page_index, markdown=md.strip()),
+            ))
+
+            if len(batch_results) >= batch_size:
+                page_count += len(batch_results)
+                batch_count += 1
+                if checkpoint_dir is not None:
+                    ckpt_start = time.time()
+                    save_batch_checkpoint(
+                        batch_results,
+                        checkpoint_dir,
+                        batch_count - 1 + (skip_pages // max(batch_size, 1)),
+                    )
+                    LOGGER.info("Checkpoint saved in %.2fs", time.time() - ckpt_start)
+                batch_elapsed = time.time() - batch_start
+                cum_elapsed = time.time() - start
+                LOGGER.info(
+                    "Batch %d complete: %d pages in %.2fs (%.2f pages/s) | cumulative: %d pages in %.2fs (%.2f pages/s)",
+                    batch_count,
+                    len(batch_results),
+                    batch_elapsed,
+                    len(batch_results) / batch_elapsed if batch_elapsed > 0 else 0,
+                    page_count,
+                    cum_elapsed,
+                    page_count / cum_elapsed if cum_elapsed > 0 else 0,
+                )
+                yield batch_results
+                batch_results = []
+                batch_start = time.time()
+
+        if batch_results:
+            page_count += len(batch_results)
+            batch_count += 1
+            if checkpoint_dir is not None:
+                ckpt_start = time.time()
+                save_batch_checkpoint(
+                    batch_results,
+                    checkpoint_dir,
+                    batch_count - 1 + (skip_pages // max(batch_size, 1)),
+                )
+                LOGGER.info("Checkpoint saved in %.2fs", time.time() - ckpt_start)
+            batch_elapsed = time.time() - batch_start
+            cum_elapsed = time.time() - start
+            LOGGER.info(
+                "Batch %d complete: %d pages in %.2fs (%.2f pages/s) | cumulative: %d pages in %.2fs (%.2f pages/s)",
+                batch_count,
+                len(batch_results),
+                batch_elapsed,
+                len(batch_results) / batch_elapsed if batch_elapsed > 0 else 0,
+                page_count,
+                cum_elapsed,
+                page_count / cum_elapsed if cum_elapsed > 0 else 0,
+            )
+            yield batch_results
+
+        if feeder_error:
+            raise feeder_error[0]
+    finally:
+        stop_event.set()
+        while True:
+            try:
+                leftover = pending_q.get_nowait()
+            except queue.Empty:
+                break
+            if leftover is not None:
+                leftover[3].cancel()
+        feeder.join(timeout=5.0)
+
+    elapsed = time.time() - start
+    total_pages = page_count + skip_pages
+    LOGGER.info("Conversion complete: %d pages in %.1fs", total_pages, elapsed)
+
+
 def convert_pages_streaming(
     pages: Iterator[PageImage],
     client: InferenceEngine,
@@ -249,6 +401,18 @@ def convert_pages_streaming(
             yield previous
 
     source = _skip_pages(pages, skip_pages)
+
+    if getattr(client, "supports_streaming_submit", False) is True:
+        yield from _convert_pages_streaming_pipelined(
+            source=source,
+            client=client,
+            batch_size=batch_size,
+            max_pages=max_pages,
+            checkpoint_dir=checkpoint_dir,
+            skip_pages=skip_pages,
+            start=start,
+        )
+        return
 
     prefetch = max(64, batch_size * 3)
     with Pipeline(source, batch_size, stop_event, prefetch_pages=prefetch) as pipeline:

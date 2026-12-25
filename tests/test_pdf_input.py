@@ -353,3 +353,85 @@ def test_parallel_render_subprocess_survives_corrupt_pdf(tmp_path):
 
     assert len(pages) == 1
     assert pages[0].doc_id == "good"
+
+
+def test_render_page_uses_direct_target_scale_from_get_size():
+    mock_bitmap = MagicMock()
+    mock_bitmap.to_pil.return_value = Image.new("RGB", (1582, 2048))
+    mock_page = MagicMock()
+    mock_page.get_size.return_value = (612.0, 792.0)
+    mock_page.render.return_value = mock_bitmap
+
+    cfg = PdfRenderingConfig(dpi=400, max_dimension=2048)
+    result = render_page(mock_page, cfg)
+
+    assert result.size == (1582, 2048)
+    passed_scale = mock_page.render.call_args.kwargs["scale"]
+    assert abs(passed_scale - (2048 / 792.0)) < 1e-6
+    mock_bitmap.close.assert_called_once()
+
+
+def test_parallel_render_reuses_persistent_worker_across_multiple_pdfs(tmp_path):
+    for name in ("a", "b", "c", "d"):
+        (tmp_path / f"{name}.pdf").write_bytes(_MINIMAL_PDF)
+
+    cfg = PdfRenderingConfig(dpi=72, max_dimension=1540)
+    items = [(tmp_path / f"{name}.pdf", name) for name in ("a", "b", "c", "d")]
+
+    spawned = 0
+    real_ctx = __import__("multiprocessing").get_context("spawn")
+    real_process = real_ctx.Process
+
+    def counting_process(*args, **kwargs):
+        nonlocal spawned
+        spawned += 1
+        return real_process(*args, **kwargs)
+
+    with patch("pdf_ocr.pdf_input.multiprocessing.get_context") as mock_get_ctx:
+        proxy = MagicMock(wraps=real_ctx)
+        proxy.Process.side_effect = counting_process
+        mock_get_ctx.return_value = proxy
+        pages = list(parallel_render(items, cfg, completed_pages={}, num_workers=1, _use_processes=True))
+
+    assert len(pages) == 4
+    assert spawned == 1
+
+
+def test_page_image_lazy_load_and_cleanup(tmp_path):
+    bmp = tmp_path / "page.bmp"
+    img = Image.new("RGB", (16, 16), color=(10, 20, 30))
+    img.save(bmp, format="BMP")
+    img.close()
+
+    page = PageImage(doc_id="d1", source="d1.pdf", page_index=0, image=None, image_path=str(bmp))
+    loaded = page.image
+    assert loaded is not None
+    assert loaded.size == (16, 16)
+    assert loaded.getpixel((0, 0)) == (10, 20, 30)
+
+    page.close()
+    assert not bmp.exists()
+    assert page.image_path is None
+
+
+def test_parallel_render_local_media_dir_false_disables_shm_files(tmp_path):
+    (tmp_path / "a.pdf").write_bytes(_MINIMAL_PDF)
+    cfg = PdfRenderingConfig(dpi=72, max_dimension=1540)
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+
+    with patch("pdf_ocr.pdf_input._get_local_media_dir_str", return_value=str(media_dir)):
+        pages = list(
+            parallel_render(
+                [(tmp_path / "a.pdf", "a")],
+                cfg,
+                completed_pages={},
+                num_workers=1,
+                _use_processes=True,
+                local_media_dir=False,
+            )
+        )
+
+    assert len(pages) == 1
+    assert pages[0].image_path is None
+    assert list(media_dir.iterdir()) == []

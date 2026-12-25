@@ -117,7 +117,7 @@ def main() -> None:
         base_url = f"http://127.0.0.1:{port}"
         server_process = launch_vllm(config, port=port, host="0.0.0.0")
         health_url = f"{base_url}/health"
-        if not wait_for_server(health_url):
+        if not wait_for_server(health_url, process=server_process):
             shutdown_server(server_process)
             raise RuntimeError("vLLM server did not become ready in time")
         client = VLLMClient(base_url=base_url, config=config)
@@ -135,7 +135,14 @@ def main() -> None:
     elif hf_repo_id and no_resume:
         LOGGER.info("Resume disabled (NO_RESUME); starting fresh")
 
-    pages = load_pdfs(source, config, token=hf_token, completed_pages=completed_pages)
+    target_media_dir = getattr(client, "_local_media_dir", None)
+    pages = load_pdfs(
+        source,
+        config,
+        token=hf_token,
+        completed_pages=completed_pages,
+        local_media_dir=target_media_dir if target_media_dir is not None else False,
+    )
 
     flush_every = int(os.environ.get("FLUSH_EVERY", "3"))
     batch_count = 0
@@ -182,6 +189,8 @@ def main() -> None:
             client.shutdown()
 
         if effective_backend != "offline":
+            if hasattr(client, "close"):
+                client.close()
             shutdown_server(server_process)
 
     elapsed = time.monotonic() - job_start

@@ -3,11 +3,13 @@ from __future__ import annotations
 import enum
 import logging
 import multiprocessing
+import os
 import queue
+import signal as _signal
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set
 
@@ -31,17 +33,74 @@ class InputType(enum.Enum):
     HF_DATASET = "hf_dataset"
 
 
-@dataclass
 class PageImage:
-    doc_id: str
-    source: str
-    page_index: int
-    image: Image.Image
+    __slots__ = ("doc_id", "source", "page_index", "_image", "image_path")
+
+    def __init__(
+        self,
+        doc_id: str,
+        source: str,
+        page_index: int,
+        image: Optional[Image.Image] = None,
+        image_path: Optional[str] = None,
+    ) -> None:
+        self.doc_id = doc_id
+        self.source = source
+        self.page_index = page_index
+        self._image = image
+        self.image_path = image_path
+
+    @property
+    def image(self) -> Optional[Image.Image]:
+        if self._image is None and self.image_path is not None:
+            with Image.open(self.image_path) as loaded:
+                self._image = loaded.convert("RGB")
+        return self._image
+
+    @image.setter
+    def image(self, value: Optional[Image.Image]) -> None:
+        self._image = value
+
+    def close(self, *, remove_file: bool = True) -> None:
+        if self._image is not None:
+            try:
+                self._image.close()
+            except Exception:
+                pass
+            self._image = None
+        if remove_file and self.image_path is not None:
+            try:
+                Path(self.image_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            self.image_path = None
+
+    def __getstate__(self) -> tuple:
+        return (self.doc_id, self.source, self.page_index, self._image, self.image_path)
+
+    def __setstate__(self, state: tuple) -> None:
+        self.doc_id, self.source, self.page_index, self._image, self.image_path = state
 
 
 def render_page(page, cfg: PdfRenderingConfig) -> Image.Image:
     scale = cfg.dpi / 72
-    image = page.render(scale=scale).to_pil()
+    get_size = getattr(page, "get_size", None)
+    if callable(get_size):
+        size = get_size()
+        if (
+            isinstance(size, tuple)
+            and len(size) == 2
+            and isinstance(size[0], (int, float))
+            and isinstance(size[1], (int, float))
+        ):
+            max_pt = max(size[0], size[1])
+            if max_pt > 0 and max_pt * scale > cfg.max_dimension:
+                scale = cfg.max_dimension / max_pt
+    bitmap = page.render(scale=scale)
+    image = bitmap.to_pil()
+    close_bitmap = getattr(bitmap, "close", None)
+    if callable(close_bitmap):
+        close_bitmap()
     w, h = image.size
     if max(w, h) > cfg.max_dimension:
         ratio = cfg.max_dimension / max(w, h)
@@ -78,83 +137,217 @@ def render_pdf_bytes(data: bytes, cfg: PdfRenderingConfig, doc_id: str, source: 
 _RENDER_CHILD_TIMEOUT = 600
 
 
-def _render_one_process(path_str, doc_id, cfg, completed_set, result_queue):
-    """Target for multiprocessing.Process — renders one PDF in an isolated child."""
+def _render_worker_loop(cfg: PdfRenderingConfig, task_queue, result_queue) -> None:
+    """Persistent subprocess worker loop rendering PDFs in crash-isolated children."""
     import faulthandler
+
     faulthandler.enable()
-    try:
-        pdf = pdfium.PdfDocument(path_str)
-        n_pages = len(pdf)
-        if len(completed_set) >= n_pages:
-            return
-        for i in range(n_pages):
-            if i in completed_set:
-                continue
-            image = render_page(pdf[i], cfg)
-            result_queue.put(PageImage(doc_id=doc_id, source=path_str, page_index=i, image=image))
-    except Exception:
-        LOGGER.warning("Failed to render %s in subprocess", doc_id, exc_info=True)
-
-
-def _render_one_isolated(item, cfg, completed_pages, out_queue, mp_ctx):
-    """Thread-level wrapper: spawns a subprocess for the pdfium work."""
-    path, doc_id = item
-    doc_completed = completed_pages.get(doc_id, set())
-    LOGGER.debug("Starting render of %s", doc_id)
-    t0 = time.monotonic()
-
-    result_queue = mp_ctx.Queue()
-    proc = mp_ctx.Process(
-        target=_render_one_process,
-        args=(str(path), doc_id, cfg, doc_completed, result_queue),
-    )
-    proc.start()
-
-    rendered = 0
-    timed_out = False
-    deadline = time.monotonic() + _RENDER_CHILD_TIMEOUT
-
-    while proc.is_alive():
-        if time.monotonic() > deadline:
-            timed_out = True
-            LOGGER.warning("Render of %s timed out after %ds, killing child", doc_id, _RENDER_CHILD_TIMEOUT)
-            proc.kill()
-            proc.join(timeout=5)
-            break
-        try:
-            page_image = result_queue.get(timeout=0.5)
-            out_queue.put(page_image)
-            rendered += 1
-        except queue.Empty:
-            continue
+    pid = os.getpid()
 
     while True:
-        try:
-            page_image = result_queue.get_nowait()
-            out_queue.put(page_image)
-            rendered += 1
-        except queue.Empty:
+        task = task_queue.get()
+        if task is None:
             break
+        path_str, doc_id, completed_set, media_dir_str = task
+        rendered = 0
+        t0 = time.monotonic()
+        try:
+            pdf = pdfium.PdfDocument(path_str)
+            try:
+                n_pages = len(pdf)
+                if len(completed_set) < n_pages:
+                    for i in range(n_pages):
+                        if i in completed_set:
+                            continue
+                        image = render_page(pdf[i], cfg)
+                        if media_dir_str:
+                            bmp_path = os.path.join(
+                                media_dir_str,
+                                f"p_{pid}_{uuid.uuid4().hex}.bmp",
+                            )
+                            image.save(bmp_path, format="BMP")
+                            image.close()
+                            page_obj = PageImage(
+                                doc_id=doc_id,
+                                source=path_str,
+                                page_index=i,
+                                image=None,
+                                image_path=bmp_path,
+                            )
+                        else:
+                            page_obj = PageImage(
+                                doc_id=doc_id,
+                                source=path_str,
+                                page_index=i,
+                                image=image,
+                            )
+                        result_queue.put(("page", page_obj))
+                        rendered += 1
+            finally:
+                pdf.close()
+        except Exception:
+            LOGGER.warning("Failed to render %s in subprocess", doc_id, exc_info=True)
+        result_queue.put(("done", doc_id, rendered, time.monotonic() - t0, pid))
 
-    if not timed_out:
-        if proc.exitcode and proc.exitcode < 0:
-            import signal as _signal
-            sig = -proc.exitcode
-            sig_name = _signal.Signals(sig).name if sig in _signal.Signals._value2member_map_ else str(sig)
-            LOGGER.warning(
-                "Render of %s crashed (signal %s), recovered %d pages",
-                doc_id, sig_name, rendered,
-            )
-        elif proc.exitcode and proc.exitcode > 0:
-            LOGGER.warning("Render of %s exited with code %d, recovered %d pages", doc_id, proc.exitcode, rendered)
-        else:
-            LOGGER.info(
-                "Rendered %d pages from %s in %.2fs (skipped %d completed)",
-                rendered, doc_id, time.monotonic() - t0, len(doc_completed),
-            )
 
-    result_queue.close()
-    result_queue.join_thread()
+class _PersistentRenderSlot:
+    """Supervises one persistent pdfium subprocess and respawns it on crash or timeout."""
+
+    def __init__(self, cfg: PdfRenderingConfig, mp_ctx) -> None:
+        self._cfg = cfg
+        self._mp_ctx = mp_ctx
+        self._proc = None
+        self._task_q = None
+        self._result_q = None
+
+    def _ensure_started(self) -> None:
+        if self._proc is not None and self._proc.is_alive():
+            return
+        self._cleanup_dead()
+        self._task_q = self._mp_ctx.Queue()
+        self._result_q = self._mp_ctx.Queue(maxsize=32)
+        self._proc = self._mp_ctx.Process(
+            target=_render_worker_loop,
+            args=(self._cfg, self._task_q, self._result_q),
+        )
+        self._proc.start()
+
+    def _drain_result_q_discard(self) -> None:
+        if self._result_q is None:
+            return
+        while True:
+            try:
+                msg = self._result_q.get_nowait()
+            except Exception:
+                break
+            if isinstance(msg, tuple) and len(msg) >= 2 and msg[0] == "page":
+                msg[1].close()
+
+    def _cleanup_dead(self, *, force_kill: bool = False) -> None:
+        if self._proc is not None:
+            if force_kill and self._proc.is_alive():
+                self._proc.kill()
+            if self._proc.is_alive():
+                self._proc.terminate()
+            self._drain_result_q_discard()
+            self._proc.join(timeout=5)
+            if self._proc.is_alive():
+                self._proc.kill()
+                self._proc.join(timeout=5)
+            self._proc = None
+        for q in (self._task_q, self._result_q):
+            if q is not None:
+                try:
+                    q.cancel_join_thread()
+                    q.close()
+                except Exception:
+                    pass
+        self._task_q = None
+        self._result_q = None
+
+    def render_doc(
+        self,
+        item: tuple[Path, str],
+        completed_pages: Dict[str, Set[int]],
+        out_queue: queue.Queue,
+        stop_event: threading.Event,
+        media_dir_str: Optional[str] = None,
+    ) -> None:
+        path, doc_id = item
+        doc_completed = completed_pages.get(doc_id, set())
+        LOGGER.debug("Starting render of %s", doc_id)
+        t0 = time.monotonic()
+
+        self._ensure_started()
+        assert self._proc is not None and self._task_q is not None and self._result_q is not None
+
+        self._task_q.put((str(path), doc_id, doc_completed, media_dir_str))
+        rendered = 0
+        deadline = t0 + _RENDER_CHILD_TIMEOUT
+
+        def _put_out(page_obj: PageImage) -> bool:
+            while not stop_event.is_set():
+                try:
+                    out_queue.put(page_obj, timeout=0.5)
+                    return True
+                except queue.Full:
+                    continue
+            page_obj.close()
+            return False
+
+        while not stop_event.is_set():
+            if time.monotonic() > deadline:
+                LOGGER.warning(
+                    "Render of %s timed out after %ds, killing child (recovered %d pages)",
+                    doc_id, _RENDER_CHILD_TIMEOUT, rendered,
+                )
+                self._cleanup_dead(force_kill=True)
+                return
+
+            try:
+                msg = self._result_q.get(timeout=0.2)
+            except queue.Empty:
+                if not self._proc.is_alive():
+                    while True:
+                        try:
+                            msg = self._result_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        if msg[0] == "page":
+                            if _put_out(msg[1]):
+                                rendered += 1
+                    exitcode = self._proc.exitcode
+                    if exitcode and exitcode < 0:
+                        sig = -exitcode
+                        sig_name = (
+                            _signal.Signals(sig).name
+                            if sig in _signal.Signals._value2member_map_
+                            else str(sig)
+                        )
+                        LOGGER.warning(
+                            "Render of %s crashed (signal %s), recovered %d pages",
+                            doc_id, sig_name, rendered,
+                        )
+                    elif exitcode and exitcode > 0:
+                        LOGGER.warning(
+                            "Render of %s exited with code %d, recovered %d pages",
+                            doc_id, exitcode, rendered,
+                        )
+                    self._cleanup_dead()
+                    return
+                continue
+
+            if msg[0] == "page":
+                if _put_out(msg[1]):
+                    rendered += 1
+            elif msg[0] == "done":
+                LOGGER.info(
+                    "Rendered %d pages from %s in %.2fs (skipped %d completed)",
+                    rendered, doc_id, time.monotonic() - t0, len(doc_completed),
+                )
+                return
+
+    def close(self) -> None:
+        if self._proc is not None and self._proc.is_alive() and self._task_q is not None:
+            try:
+                self._task_q.put_nowait(None)
+            except Exception:
+                pass
+            deadline = time.monotonic() + 5.0
+            while self._proc.is_alive() and time.monotonic() < deadline:
+                self._drain_result_q_discard()
+                self._proc.join(timeout=0.1)
+        self._cleanup_dead(force_kill=True)
+
+
+def _get_local_media_dir_str() -> Optional[str]:
+    try:
+        from .server import get_active_local_media_dir
+
+        media_dir = get_active_local_media_dir()
+        return str(media_dir) if media_dir is not None else None
+    except Exception:
+        return None
 
 
 def parallel_render(
@@ -162,33 +355,67 @@ def parallel_render(
     cfg: PdfRenderingConfig,
     completed_pages: Dict[str, Set[int]],
     num_workers: int = 2,
-    queue_size: int = 64,
+    queue_size: int = 256,
     _use_processes: bool = True,
+    local_media_dir: Optional[Path | str | bool] = None,
 ) -> Iterator[PageImage]:
-    out_queue: queue.Queue[PageImage | None] = queue.Queue(maxsize=queue_size)
+    effective_queue_size = max(queue_size, num_workers * 16)
+    out_queue: queue.Queue[PageImage | None] = queue.Queue(maxsize=effective_queue_size)
+    stop_event = threading.Event()
     error: list[BaseException] = []
     error_lock = threading.Lock()
 
     if _use_processes:
         mp_ctx = multiprocessing.get_context("spawn")
+        if local_media_dir is False:
+            media_dir_str = None
+        elif isinstance(local_media_dir, (str, Path)):
+            media_dir_str = str(local_media_dir)
+        else:
+            media_dir_str = _get_local_media_dir_str()
+        items_iter = iter(pdf_items)
+        items_lock = threading.Lock()
+
+        def _slot_worker() -> None:
+            slot = _PersistentRenderSlot(cfg, mp_ctx)
+            try:
+                while not stop_event.is_set():
+                    with items_lock:
+                        try:
+                            item = next(items_iter)
+                        except StopIteration:
+                            return
+                    slot.render_doc(
+                        item,
+                        completed_pages=completed_pages,
+                        out_queue=out_queue,
+                        stop_event=stop_event,
+                        media_dir_str=media_dir_str,
+                    )
+            finally:
+                slot.close()
 
         def _producer() -> None:
             try:
                 with ThreadPoolExecutor(max_workers=num_workers) as pool:
-                    futures = []
-                    for item in pdf_items:
-                        futures.append(
-                            pool.submit(_render_one_isolated, item, cfg, completed_pages, out_queue, mp_ctx)
-                        )
+                    futures = [pool.submit(_slot_worker) for _ in range(num_workers)]
                     for f in futures:
                         f.result()
             except Exception as exc:
                 with error_lock:
                     error.append(exc)
             finally:
-                out_queue.put(None)
+                while True:
+                    try:
+                        out_queue.put(None, timeout=0.5)
+                        break
+                    except queue.Full:
+                        if stop_event.is_set():
+                            break
     else:
         def _render_one(item: tuple[Path, str]) -> None:
+            if stop_event.is_set():
+                return
             path, doc_id = item
             try:
                 pdf = pdfium.PdfDocument(str(path))
@@ -200,12 +427,23 @@ def parallel_render(
                 t0 = time.monotonic()
                 rendered = 0
                 for i in range(n_pages):
+                    if stop_event.is_set():
+                        return
                     if i in doc_completed:
                         continue
                     image = render_page(pdf[i], cfg)
-                    out_queue.put(PageImage(
+                    page_obj = PageImage(
                         doc_id=doc_id, source=str(path), page_index=i, image=image,
-                    ))
+                    )
+                    while not stop_event.is_set():
+                        try:
+                            out_queue.put(page_obj, timeout=0.5)
+                            break
+                        except queue.Full:
+                            continue
+                    else:
+                        page_obj.close()
+                        return
                     rendered += 1
                 LOGGER.info(
                     "Rendered %d pages from %s in %.2fs (skipped %d completed)",
@@ -219,6 +457,8 @@ def parallel_render(
                 with ThreadPoolExecutor(max_workers=num_workers) as pool:
                     futures = []
                     for item in pdf_items:
+                        if stop_event.is_set():
+                            break
                         futures.append(pool.submit(_render_one, item))
                     for f in futures:
                         f.result()
@@ -226,18 +466,33 @@ def parallel_render(
                 with error_lock:
                     error.append(exc)
             finally:
-                out_queue.put(None)
+                while True:
+                    try:
+                        out_queue.put(None, timeout=0.5)
+                        break
+                    except queue.Full:
+                        if stop_event.is_set():
+                            break
 
     producer = threading.Thread(target=_producer, daemon=True)
     producer.start()
 
-    while True:
-        item = out_queue.get()
-        if item is None:
-            break
-        yield item
-
-    producer.join(timeout=5.0)
+    try:
+        while True:
+            item = out_queue.get()
+            if item is None:
+                break
+            yield item
+    finally:
+        stop_event.set()
+        while True:
+            try:
+                leftover = out_queue.get_nowait()
+            except queue.Empty:
+                break
+            if leftover is not None:
+                leftover.close()
+        producer.join(timeout=5.0)
 
     with error_lock:
         if error:
@@ -267,6 +522,7 @@ def _load_directory(
     cfg: PdfRenderingConfig,
     completed_pages: Optional[Dict[str, Set[int]]] = None,
     render_workers: int = 4,
+    local_media_dir: Optional[Path | str | bool] = None,
 ) -> Iterator[PageImage]:
     base = Path(source)
     pdf_files = sorted(base.rglob("*.pdf"))
@@ -277,19 +533,22 @@ def _load_directory(
         items, cfg,
         completed_pages=completed_pages or {},
         num_workers=render_workers,
+        local_media_dir=local_media_dir,
     )
 
 
 def _load_hf_dataset(source: str, cfg: PdfRenderingConfig, pdf_column: Optional[str] = None,
                      split: str = "train", token: Optional[str] = None,
                      completed_pages: Optional[Dict[str, Set[int]]] = None,
-                     render_workers: int = 4) -> Iterator[PageImage]:
+                     render_workers: int = 4,
+                     local_media_dir: Optional[Path | str | bool] = None) -> Iterator[PageImage]:
     repo_id = source.removeprefix("hf://")
 
     try:
         yield from _load_hf_repo_files(
             repo_id, cfg, token=token,
             completed_pages=completed_pages, render_workers=render_workers,
+            local_media_dir=local_media_dir,
         )
         return
     except Exception:
@@ -341,6 +600,7 @@ def _load_hf_repo_files(
     token: Optional[str] = None,
     completed_pages: Optional[Dict[str, Set[int]]] = None,
     render_workers: int = 4,
+    local_media_dir: Optional[Path | str | bool] = None,
 ) -> Iterator[PageImage]:
     api = HfApi()
     all_files = api.list_repo_files(repo_id, repo_type="dataset", token=token)
@@ -366,6 +626,7 @@ def _load_hf_repo_files(
         _iter_downloads(), cfg,
         completed_pages=completed_pages or {},
         num_workers=render_workers,
+        local_media_dir=local_media_dir,
     )
 
 
@@ -383,7 +644,9 @@ def _detect_pdf_column(ds, pdf_column: Optional[str] = None) -> Optional[str]:
 
 def load_pdfs(source: str, config: ModelConfig, pdf_column: Optional[str] = None,
               split: str = "train", token: Optional[str] = None,
-              completed_pages: Optional[Set] = None) -> Iterator[PageImage]:
+              completed_pages: Optional[Set] = None,
+              *,
+              local_media_dir: Optional[Path | str | bool] = None) -> Iterator[PageImage]:
     input_type = detect_input_type(source)
     LOGGER.info("Detected input type: %s for source: %s", input_type.value, source)
 
@@ -400,10 +663,12 @@ def load_pdfs(source: str, config: ModelConfig, pdf_column: Optional[str] = None
         yield from _load_directory(
             source, config.pdf_rendering,
             completed_pages=completed_by_doc, render_workers=render_workers,
+            local_media_dir=local_media_dir,
         )
     elif input_type == InputType.HF_DATASET:
         yield from _load_hf_dataset(
             source, config.pdf_rendering, pdf_column=pdf_column,
             split=split, token=token,
             completed_pages=completed_by_doc, render_workers=render_workers,
+            local_media_dir=local_media_dir,
         )
